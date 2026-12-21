@@ -1,0 +1,6 @@
+{
+  "name": "refeicoes",
+  "private": true,
+  "type": "module",
+  "scripts": { "start": "node servidor.mjs", "test": "node --test testes/motor.test.mjs" }
+}
