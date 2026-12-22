@@ -2,6 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { ALIMENTOS } from '../js/alimentos.js';
 import { RECEITAS } from '../js/receitas.js';
+import { NOMES_COM_PASSOS, escreverPasso } from '../js/passos.js';
+import { imagem } from '../js/imagens.js';
 import * as M from '../js/motor.js';
 
 const mapa = new Map(RECEITAS.map((r) => [r.id, r]));
@@ -98,4 +100,35 @@ test('importar: dados do botão, CSV e ligação insegura', () => {
 test('sobras: o almoço repete o jantar anterior', () => {
   const pl = M.gerarPlano(RECEITAS, perfil({ sobras: true }), '2026-12-21', 3, { semente: 4 }); const de = (d, r) => pl[d].find((x) => x.refeicao === r).itens.at(-1);
   assert.equal(de('2026-12-22', 'almoco').receita, de('2026-12-21', 'jantar').receita); assert.ok(de('2026-12-22', 'almoco').sobra);
+});
+
+test('preparação: detalhada, sem marcas por preencher e com todos os ingredientes', () => {
+  const norm = (x) => M.normalizar(x).replace(/[,.\/]/g, ' '); const erros = [];
+  const extra = { atum: ['atum'], coxafrango: ['frango'], frutosverm: ['frutos vermelhos'], lulas: ['lulas'], couve: ['couve', 'grelos'], paoint: ['pao'], pao: ['pao'], tomatepelado: ['tomate pelado'], alhopo: ['alho em po'], massa: ['massa'], picada: ['carne picada'], arborio: ['arroz'], noodles: ['noodles'], bebidaveg: ['bebida de aveia'], sementes: ['chia'], soja: ['molho de soja'], limao: ['limao'], grego: ['iogurte grego'], fresco: ['queijo fresco'], caldo: ['caldo'], ameijoa: ['ameijoas'] };
+  for (const r of RECEITAS) {
+    const texto = r.passos.map((p) => escreverPasso(p, r, 1)); const tudo = norm(texto.join(' '));
+    if (r.passos.length < (r.minutos <= 5 ? 3 : 5)) erros.push(`${r.nome}: só ${r.passos.length} passos`);
+    for (const p of texto) if (/[{}[\]|=*]|undefined|NaN|ingrediente principal|  | [.,]/.test(p) || !/[.!)]$/.test(p)) erros.push(`${r.nome}: «${p}»`);
+    for (const i of r.ingredientes) { const a = ALIMENTOS[i.id]; if (!(extra[i.id] ?? [a.nome.replace(/\(.*?\)/g, ''), ...a.sinonimos]).some((s) => tudo.includes(norm(s).replace(/s$/, '')))) erros.push(`${r.nome}: falta ${a.nome}`); }
+  }
+  assert.deepEqual(erros, []); assert.equal(NOMES_COM_PASSOS.length, new Set(NOMES_COM_PASSOS).size);
+  const r = mapa.get('risoto-de-cogumelos'); assert.match(escreverPasso('{arborio} e {arborio*2}', r, 1), /^80 g e 160 ml$/);
+});
+
+test('balanço do dia: só diz que é equilibrado quando cumpre tudo', () => {
+  const p = perfil(); let bons = 0; let n = 0;
+  for (let s = 0; s < 20; s++) for (const d of Object.values(M.gerarPlano(RECEITAS, p, '2026-12-21', 7, { semente: s }))) {
+    const b = M.balanco(p, d, mapa); const t = M.totaisDoDia(d, mapa); n++; assert.ok(b.porque.length + b.melhorar.length >= 5);
+    if (b.nivel === 'bom') { bons++; assert.ok(t.legumes >= 400 && t.fibra >= 25 && t.sal <= 5); } else assert.ok(b.melhorar.length);
+  }
+  console.log(`dias equilibrados: ${bons} de ${n}`);
+  assert.equal(M.balanco(p, [], mapa).nivel, 'melhorar');
+  assert.deepEqual(M.agua(perfil({ sexo: 'f' })), { litros: 1.6, copos: 6, refeicoes: 4, entre: 2 }); assert.ok(M.agua(perfil({ sexo: 'm', atividade: 1.6 })).litros === 2.5);
+  for (let i = 0; i < 12; i++) assert.equal(new Set(M.dicas(M.somarDias('2026-12-21', i))).size, 2);
+});
+
+test('imagens: todas as receitas têm desenho válido, sempre igual, também as importadas', () => {
+  const imp = M.prepararReceita({ nome: 'Coisa <b>nova</b>', ingredientes: ['300 g seitan', '2 ovos'] });
+  for (const r of [...RECEITAS, imp]) { const s = imagem(r); assert.match(s, /^<svg [\s\S]+<\/svg>$/); assert.ok(!/NaN|undefined|Infinity|style=|<b>/.test(s), r.nome); assert.equal(imagem(structuredClone(r)), s); }
+  assert.ok(!imagem(mapa.get('hamburguer-caseiro-de-peru-picado')).includes('#cc4327'), 'hambúrguer desenhado como piza');
 });

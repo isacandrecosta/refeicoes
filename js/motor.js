@@ -194,9 +194,9 @@ export function candidatas(receitas, p, cod, dia) {
 function escolher(lista, ctx) {
   let melhor = null; let nota = -Infinity;
   for (const r of lista) {
-    const usos = ctx.usos[r.id] ?? 0; const tipo = tipoPrincipal(r); const n = nutricao(r);
+    const usos = ctx.usos[r.id] ?? 0; let i = ctx.info.get(r); if (!i) ctx.info.set(r, i = { tipo: tipoPrincipal(r), n: nutricao(r), cor: avaliar(r).cor }); const { tipo, n } = i;
     let s = ctx.rnd() * 3 + (ctx.p.cozinhas[r.cozinha] ?? 1) * 1.2 - usos * 5 + (ctx.gostos[r.id] ?? 0) * 3;
-    s += { verde: 1.2, amarelo: 0.3, vermelho: -1 }[avaliar(r).cor];
+    s += { verde: 1.2, amarelo: 0.3, vermelho: -1 }[i.cor];
     if (ctx.alvo) { const f = ctx.alvo / n.kcal; if (f > 1.8 || f < 0.6) s -= 3; }
     if (r.refeicoes.includes('R')) {
       const c = ctx.tipos;
@@ -210,30 +210,37 @@ function escolher(lista, ctx) {
   return melhor;
 }
 
-const contexto = (p, semente, gostos) => ({ p, rnd: aleatorio(semente), gostos: gostos ?? {}, usos: {}, tipos: {}, anterior: '' });
+const contexto = (p, semente, gostos) => ({ p, rnd: aleatorio(semente), gostos: gostos ?? {}, usos: {}, tipos: {}, anterior: '', info: new Map() });
 const registar = (ctx, r, principal) => { ctx.usos[r.id] = (ctx.usos[r.id] ?? 0) + 1; if (principal) { const t = tipoPrincipal(r); ctx.tipos[t] = (ctx.tipos[t] ?? 0) + 1; ctx.anterior = t; } };
 
-/** Plano: { [data]: [{ refeicao, itens: [{ receita, fator, sobra? }] }] } */
+const TENTATIVAS = 8;
+/** Plano: { [data]: [{ refeicao, itens: [{ receita, fator, sobra? }] }] }. Para cada dia compara várias hipóteses e fica com a mais equilibrada. */
 export function gerarPlano(receitas, p, inicio, dias = 7, { semente = 1, gostos } = {}) {
-  const alvo = necessidades(p); const partes = partesDoDia(p); const ctx = contexto(p, semente, gostos); const plano = {};
+  const alvo = necessidades(p); const partes = partesDoDia(p); let ctx = contexto(p, semente, gostos); const plano = {}; const mapa = new Map(receitas.map((r) => [r.id, r]));
   let jantarAnterior = null;
   for (let d = 0; d < dias; d++) {
-    const dia = somarDias(inicio, d);
-    plano[dia] = partes.map((ref) => {
-      const kcal = alvo.kcal * ref.parte; const itens = []; let resto = kcal;
-      if (ref.cod === 'R' && (p.sopa === ref.id || p.sopa === 'ambas')) {
-        const s = escolher(candidatas(receitas, p, 'S', dia), { ...ctx, alvo: 0 });
-        if (s) { registar(ctx, s, false); itens.push({ receita: s.id, fator: 1 }); resto -= nutricao(s).kcal; }
-      }
-      const sobra = p.sobras && ref.id === 'almoco' && jantarAnterior;
-      const r = sobra ? jantarAnterior : escolher(candidatas(receitas, p, ref.cod, dia), { ...ctx, alvo: resto });
-      if (r) {
-        if (!sobra) registar(ctx, r, ref.cod === 'R');
-        itens.push({ receita: r.id, fator: fatorPorcao(r, resto), ...(sobra ? { sobra: true } : {}) });
-        if (ref.id === 'jantar') jantarAnterior = r;
-      }
-      return { refeicao: ref.id, itens };
-    });
+    const dia = somarDias(inicio, d); const porCod = {}; const lista = (cod) => (porCod[cod] ??= candidatas(receitas, p, cod, dia)); let melhor = null;
+    for (let k = 0; k < TENTATIVAS && melhor?.falhas !== 0; k++) {
+      const c = { ...ctx, usos: { ...ctx.usos }, tipos: { ...ctx.tipos } }; let jantar = null;
+      const refs = partes.map((ref) => {
+        const itens = []; let resto = alvo.kcal * ref.parte;
+        if (ref.cod === 'R' && (p.sopa === ref.id || p.sopa === 'ambas')) {
+          const s = escolher(lista('S'), { ...c, alvo: 0 });
+          if (s) { registar(c, s, false); itens.push({ receita: s.id, fator: 1 }); resto -= nutricao(s).kcal; }
+        }
+        const sobra = p.sobras && ref.id === 'almoco' && jantarAnterior;
+        const r = sobra ? jantarAnterior : escolher(lista(ref.cod), { ...c, alvo: resto });
+        if (r) {
+          if (!sobra) registar(c, r, ref.cod === 'R');
+          itens.push({ receita: r.id, fator: fatorPorcao(r, resto), ...(sobra ? { sobra: true } : {}) });
+          if (ref.id === 'jantar') jantar = r;
+        }
+        return { refeicao: ref.id, itens };
+      });
+      const { falhas } = balanco(p, refs, mapa);
+      if (!melhor || falhas < melhor.falhas) melhor = { refs, falhas, c, jantar };
+    }
+    plano[dia] = melhor.refs; ctx = melhor.c; jantarAnterior = melhor.jantar ?? jantarAnterior;
   }
   return plano;
 }
@@ -288,20 +295,39 @@ export function quantidade(id, g) {
   return peso;
 }
 
-// ---------- Dicas ----------
-export function dicas(p, refeicoes, mapa, dia) {
-  const alvo = necessidades(p); const t = totaisDoDia(refeicoes, mapa); const d = [];
-  d.push(`Água: aponta para cerca de ${p.atividade >= 1.6 ? '2 a 2,5' : '1,5 a 2'} litros ao longo do dia, e mais com calor ou exercício.`);
-  if (refeicoes?.length) {
-    if (t.fibra < alvo.fibra) d.push('Fibra um pouco baixa hoje: junta uma peça de fruta com casca ou troca para pão, massa ou arroz integral.');
-    if (t.sal > alvo.sal) d.push('O dia já tem bastante sal: tempera com limão, alho e ervas em vez de sal.');
-    if (t.proteina < alvo.proteina * 0.85) d.push('Falta alguma proteína: um iogurte skyr, um ovo ou uma porção de leguminosas ajudam.');
-    if (t.legumes < 400) d.push('Para chegar aos 400 g de fruta e legumes, junta uma salada ou uma sopa.');
-    if (t.hidratos * 4 > t.kcal * 0.55) d.push('Já tens hidratos suficientes nas refeições de hoje: dispensa o pão extra a acompanhar.');
-  }
-  const gerais = ['Se comeres pão, prefere integral ou de mistura.', 'Enche metade do prato com legumes, um quarto com proteína e um quarto com hidratos.', 'Come devagar: a sensação de saciedade demora cerca de 20 minutos a chegar.', 'Deixa a fruta à vista e as bolachas fora dela.', 'Uma caminhada curta depois de comer ajuda a digestão.', 'Cozinha a dobrar uma vez por semana e congela.', 'Prefere água a sumos e refrigerantes.'];
-  d.push(gerais[Number(dia.replace(/-/g, '')) % gerais.length]);
-  return d;
+// ---------- Sugestões e balanço do dia ----------
+/** Água a beber por dia (litros e copos de 250 ml). Parte da referência europeia (EFSA): 2 l para mulheres e 2,5 l para homens, em que a comida já dá cerca de 20%. */
+export function agua(p) {
+  const litros = Math.round(({ f: 1.6, m: 2 }[p.sexo] ?? 1.8) * 10 + (p.atividade >= 1.6 ? 5 : 0)) / 10;
+  const copos = Math.round(litros / 0.25); const refeicoes = partesDoDia(p).length;
+  return { litros, copos, refeicoes: Math.min(copos, refeicoes), entre: Math.max(0, copos - refeicoes) };
+}
+
+const n0 = (v) => Math.round(v).toLocaleString('pt-PT');
+/** Porque é que o dia é (ou não é) equilibrado: { nivel: 'bom' | 'quase' | 'melhorar', porque, melhorar }. Só conta o que está no plano. */
+export function balanco(p, refeicoes, mapa) {
+  const alvo = necessidades(p); const t = totaisDoDia(refeicoes, mapa); const porque = []; const melhorar = [];
+  if (!t.kcal) return { nivel: 'melhorar', falhas: 5, porque, melhorar: ['Este dia ainda não tem receitas.'] };
+  const rs = refeicoes.flatMap((r) => r.itens).map((i) => mapa.get(i.receita)).filter(Boolean); const ids = new Set(rs.flatMap((r) => r.ingredientes.map((i) => i.id)));
+  const tipos = new Set(rs.map(tipoPrincipal)); let falhas = 0;
+  const ver = (ok, sim, nao) => { if (ok) porque.push(sim); else { falhas++; melhorar.push(nao); } };
+  ver(t.legumes >= 400, `tem ${n0(t.legumes)} g de fruta, legumes e leguminosas, acima dos 400 g recomendados`, `Tens ${n0(t.legumes)} g de fruta, legumes e leguminosas. Para chegar aos 400 g, junta uma salada, uma sopa ou uma peça de fruta.`);
+  ver(t.fibra >= alvo.fibra, `tem ${n0(t.fibra)} g de fibra, que ajuda o intestino e dá saciedade`, `A fibra fica em ${n0(t.fibra)} g, abaixo dos ${alvo.fibra} g. Come fruta com casca ou troca para pão, massa ou arroz integral.`);
+  ver(t.proteina >= alvo.proteina * 0.9, `tem ${n0(t.proteina)} g de proteína, o suficiente para manter os músculos`, `A proteína fica em ${n0(t.proteina)} g, abaixo dos ${alvo.proteina} g do teu objetivo. Um skyr, um ovo ou leguminosas ajudam.`);
+  ver(t.sal <= alvo.sal, `o sal fica em ${t.sal.toLocaleString('pt-PT', { maximumFractionDigits: 1 })} g, dentro do máximo de ${alvo.sal} g`, `O sal chega a ${t.sal.toLocaleString('pt-PT', { maximumFractionDigits: 1 })} g e o máximo é ${alvo.sal} g. Tempera com limão, alho e ervas.`);
+  const desvio = t.kcal / alvo.kcal - 1;
+  ver(Math.abs(desvio) <= 0.12, `as calorias (${n0(t.kcal)}) ficam perto da tua estimativa (${n0(alvo.kcal)})`, desvio > 0 ? `São ${n0(t.kcal)} kcal, acima da tua estimativa de ${n0(alvo.kcal)}. Troca um dos pratos por um mais leve.` : `São ${n0(t.kcal)} kcal, abaixo da tua estimativa de ${n0(alvo.kcal)}. Junta um lanche ou aumenta uma porção.`);
+  if (tipos.has('peixe')) porque.push('inclui peixe'); if (tipos.has('legum')) porque.push('inclui um prato com proteína vegetal');
+  const verdes = [...ids].filter((id) => ['veg', 'fruta', 'legum'].includes(ALIMENTOS[id]?.tipo)).length; if (verdes >= 7) porque.push(`junta ${verdes} vegetais e frutas diferentes, com vitaminas variadas`);
+  if (tipos.has('vermelha') && rs.filter((r) => tipoPrincipal(r) === 'vermelha').length > 1) melhorar.push('Há carne vermelha em duas refeições. Troca uma por peixe, aves ou leguminosas.');
+  const desconhecidos = rs.some((r) => nutricao(r).desconhecidos); if (desconhecidos) melhorar.push('Há receitas com ingredientes por identificar, por isso estas contas estão incompletas.');
+  return { nivel: falhas === 0 && !desconhecidos ? 'bom' : falhas <= 2 ? 'quase' : 'melhorar', falhas, porque, melhorar };
+}
+
+/** Duas sugestões gerais, diferentes de dia para dia. */
+export function dicas(dia) {
+  const gerais = ['Se comeres pão, prefere integral ou de mistura.', 'Enche metade do prato com legumes, um quarto com proteína e um quarto com hidratos.', 'Come devagar: a sensação de saciedade demora cerca de 20 minutos a chegar.', 'Deixa a fruta à vista e as bolachas fora dela.', 'Uma caminhada curta depois de comer ajuda a digestão e a glicemia.', 'Cozinha a dobrar uma vez por semana e congela.', 'Prefere água a sumos e refrigerantes.', 'Levanta-te uns minutos por cada hora sentado.', 'Prova antes de juntar sal: o limão e as ervas também dão sabor.', 'Tenta jantar pelo menos duas horas antes de te deitares.'];
+  const k = Math.round(Date.parse(`${dia}T00:00:00Z`) / 864e5); return [gerais[k % 10], gerais[(k + 5) % 10]];
 }
 
 // ---------- Importação ----------
